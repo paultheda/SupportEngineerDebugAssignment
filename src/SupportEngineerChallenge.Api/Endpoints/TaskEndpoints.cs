@@ -14,13 +14,13 @@ public static class TaskEndpoints
         group.MapGet("", async (string userId, int? limit, AppDbContext db, ILogger<Program> logger) =>
         {
             var sw = Stopwatch.StartNew();
-            var all = await db.Tasks.AsNoTracking().ToListAsync();
-
-            var filtered = all
-                .Where(t => t.UserId == userId)
-                .OrderByDescending(t => t.CreatedAt)
-                .Take(Math.Clamp(limit ?? 50, 1, 200))
-                .ToList();
+            // Push WHERE, ORDER BY, and TAKE to SQLite — previously fetched all rows into memory first
+            var filtered = await db.Tasks
+                .AsNoTracking()
+                .Where(t => t.UserId == userId)        // WHERE in SQL
+                .OrderByDescending(t => t.CreatedAt)   // ORDER BY in SQL
+                .Take(Math.Clamp(limit ?? 50, 1, 200)) // LIMIT in SQL
+                .ToListAsync();
 
             sw.Stop();
             logger.LogInformation(
@@ -38,10 +38,14 @@ public static class TaskEndpoints
                 "CreateTask request UserId={UserId} Title={Title} X-Client-Timestamp present={HasTimestamp} length={Length}",
                 req?.UserId ?? "(null)", req?.Title ?? "(null)", hasTimestamp, clientTimestamp?.Length ?? 0);
 
-            var createdAt = DateTime.Parse(clientTimestamp);
-
-            if (string.IsNullOrWhiteSpace(req.UserId) || string.IsNullOrWhiteSpace(req.Title))
+            if (req is null || string.IsNullOrWhiteSpace(req.UserId) || string.IsNullOrWhiteSpace(req.Title))
                 return Results.BadRequest(new { message = "userId and title are required" });
+
+            // Fall back to UtcNow when the client omits the header — server receipt
+            // time is a valid creation timestamp and avoids a 500.
+            var createdAt = DateTime.TryParse(clientTimestamp, out var parsed)
+                ? parsed.ToUniversalTime()
+                : DateTime.UtcNow;
 
             var task = new TaskItem
             {
